@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Agent-Browser Action Log",
+  "version": "0.1.0",
+  "description": "Native Chrome Side Panel displaying the local harness flight recorder log.",
+  "permissions": ["sidePanel", "tabs"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "action": {
+    "default_title": "Toggle Action Log Sidebar"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  }
+}

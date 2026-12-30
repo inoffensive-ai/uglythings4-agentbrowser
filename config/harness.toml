@@ -1,0 +1,30 @@
+# agent-browser local-only harness configuration
+
+[ipc]
+# Default loopback/unix bind; set allow_non_loopback = true (or --allow-non-loopback) to bind LAN/all interfaces.
+bind_mode = "unix"
+socket_path = "/tmp/agent-browser-harness.sock"
+socket_mode = "0600"
+loopback_addr = "127.0.0.1:9444"
+http_feed_addr = "127.0.0.1:9445"
+allow_non_loopback = false
+
+[browser]
+engine = "chromium-pinned" # or "cef-minimal"
+vendor_bin = "vendor/chromium/chrome"
+cdp_host = "127.0.0.1"
+cdp_port = 9222
+profile_dir = "profiles/agent-isolated"
+visible = true
+window_badge = "AGENT CONTROL"
+
+[policies]
+# Non-blocking handling for alert/confirm/prompt & window.open
+js_dialog_policy = "auto-dismiss-and-log"
+popup_policy = "block-and-emit-event"
+treat_dom_as_untrusted = true
+
+[recorder]
+flight_log = "logs/flight_recorder.jsonl"
+screenshot_dir = "captures"
+log_level = "standard" # minimal | standard | verbose

@@ -1,0 +1,29 @@
+# Runtime state, profiles, cookies, caches, sockets, logs, secrets
+profiles/
+logs/
+captures/
+target/
+__pycache__/
+*.pyc
+*.sqlite*
+*.db*
+*.jsonl
+*.sock
+*.pid
+.env
+.env.*
+*.pat
+*.key
+*.pem
+*credentials*
+*cookies*
+
+# Large vendored binary archives & unpacked browser trees (keep manifests/checksums tracked)
+vendor/*.tar.*
+vendor/*.zip
+vendor/*.archive
+vendor/chromium/
+vendor/cef/
+third_party/*.tar.*
+third_party/*.zip
+third_party/*.archive
