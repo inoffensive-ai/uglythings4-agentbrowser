@@ -5,7 +5,8 @@
 - Local-only UNIX (`0600`) + optional non-loopback (`--allow-non-loopback`) Rust recorder/scanner sidecar (`src/main.rs`, `src/recorder.rs`, `src/scanner.rs`).
 - Unified ingestion routed by scope into `logs/flight_recorder.jsonl` and `logs/scopes/{replay,behavior,analysis}.jsonl` with monotonic `seq`, `ts_ms`, SHA-256, and `?scope=...&after_seq=...` incremental HTTP tailing (`127.0.0.1:9445`, wildcard CORS removed).
 - Isolated Chromium Side Panel (`host/sidebar-ext/`) with Scope/Level/Manual-only controls and incremental DOM updates.
-- Isolated-world CDP tap (`host/cdp_tap.py`) capturing `human_click` (coordinates, viewport/scroll, selector path, role, text, modifiers), `input_change` (password/CC values redacted), `key_press`, plus debounced `mouse_move`, `mouse_over`, and `scroll` in `behavior.jsonl`.
+- Native Rust isolated-world CDP tap (`src/cdp.rs`) capturing `human_click` (coordinates, viewport/scroll, selector path, role, text, modifiers), `input_change` (password/CC values redacted), `key_press`, plus debounced `mouse_move`, `mouse_over`, and `scroll` in `behavior.jsonl`.
+- Live external control commands over `/tmp/agent-browser-harness.sock` (`cdp_tabs`, `cdp_open`, `cdp_activate`, `cdp_close`, `cdp_navigate`, `cdp_click`, `cdp_type`, `cdp_eval`, `cdp_dom`, `cdp_screenshot`) documented in [socket-control.md](socket-control.md).
 
 ## Next Milestones (Planned)
 

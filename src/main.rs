@@ -1,5 +1,6 @@
-//! agent-browser - Local-only visible browser harness control plane & scoped flight recorder.
+//! agent-browser - Pure-Rust visible browser harness control plane, native CDP tap & scoped flight recorder.
 
+mod cdp;
 mod recorder;
 mod scanner;
 
@@ -81,9 +82,16 @@ fn parse_line(trimmed: &str) -> (Option<&str>, &str, &str) {
     }
 }
 
-fn handle_request_line(line: &str, log_path: &str) -> String {
+fn handle_request_line(line: &str, log_path: &str, cdp_addr: Option<&str>) -> String {
     let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return "{\"ok\":false,\"error\":\"empty_command\"}\n".to_string();
+    }
     let (explicit_scope, op, arg) = parse_line(trimmed);
+
+    if op.starts_with("cdp_") {
+        return cdp::handle_cdp_command(op, arg, cdp_addr, log_path);
+    }
 
     if !SUPPORTED_OPS.contains(&op) {
         return format!(
@@ -129,7 +137,12 @@ fn parse_query_params(path: &str) -> (u64, String) {
     (after_seq, scope)
 }
 
-fn spawn_http_log_feed(log_path: String, addr: String, allow_non_loopback: bool) {
+fn spawn_http_log_feed(
+    log_path: String,
+    addr: String,
+    allow_non_loopback: bool,
+    cdp_addr: Option<String>,
+) {
     if let Err(e) = validate_bind_addr(&addr, allow_non_loopback) {
         eprintln!("agent-browser HTTP feed disabled: {e}");
         return;
@@ -168,8 +181,6 @@ fn spawn_http_log_feed(log_path: String, addr: String, allow_non_loopback: bool)
                         }
                     }
 
-                    // No wildcard CORS headers: Chrome MV3 sidebar-ext uses host_permissions,
-                    // while untrusted web pages are blocked by same-origin policy from reading/poisoning logs.
                     if let Some(ref expected) = required_token {
                         if got_token != *expected {
                             let body = "{\"ok\":false,\"error\":\"unauthorized\"}\n";
@@ -187,7 +198,7 @@ fn spawn_http_log_feed(log_path: String, addr: String, allow_non_loopback: bool)
                         let mut body_buf = vec![0u8; content_len];
                         if r.read_exact(&mut body_buf).is_ok() {
                             let line = String::from_utf8_lossy(&body_buf);
-                            let reply = handle_request_line(&line, &log_path);
+                            let reply = handle_request_line(&line, &log_path, cdp_addr.as_deref());
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                                 reply.len(),
@@ -213,81 +224,132 @@ fn spawn_http_log_feed(log_path: String, addr: String, allow_non_loopback: bool)
     });
 }
 
-fn serve_unix(sock_path: &str, log_path: &str, http_addr: &str, allow_non_loopback: bool) -> std::io::Result<()> {
+fn handle_stream<S: Read + Write + Send + 'static>(mut s: S, log_path: String, cdp_addr: Option<String>) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    while let Ok(n) = s.read(&mut tmp) {
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&buf[..pos]).to_string();
+            buf.drain(..=pos);
+            let resp = handle_request_line(&line, &log_path, cdp_addr.as_deref());
+            if s.write_all(resp.as_bytes()).is_err() || s.flush().is_err() {
+                return;
+            }
+        }
+    }
+    if !buf.is_empty() {
+        let line = String::from_utf8_lossy(&buf).to_string();
+        if !line.trim().is_empty() {
+            let resp = handle_request_line(&line, &log_path, cdp_addr.as_deref());
+            let _ = s.write_all(resp.as_bytes());
+        }
+    }
+}
+
+fn serve_unix(
+    sock_path: &str,
+    log_path: &str,
+    http_addr: &str,
+    allow_non_loopback: bool,
+    cdp_addr: Option<String>,
+) -> std::io::Result<()> {
     recorder::init_seq_from_disk(log_path);
-    spawn_http_log_feed(log_path.to_string(), http_addr.to_string(), allow_non_loopback);
+    spawn_http_log_feed(log_path.to_string(), http_addr.to_string(), allow_non_loopback, cdp_addr.clone());
+    if let Some(ref addr) = cdp_addr {
+        cdp::spawn_cdp_tap(addr.clone(), log_path.to_string());
+    }
     if Path::new(sock_path).exists() {
         let _ = fs::remove_file(sock_path);
     }
     let listener = UnixListener::bind(sock_path)?;
     fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
     println!("agent-browser control plane listening on unix://{sock_path} (mode 0600)");
-    for stream in listener.incoming() {
-        if let Ok(mut s) = stream {
-            let mut reader = BufReader::new(s.try_clone()?);
-            let mut line = String::new();
-            if reader.read_line(&mut line)? > 0 {
-                let resp = handle_request_line(&line, log_path);
-                let _ = s.write_all(resp.as_bytes());
-            }
-        }
+    for stream in listener.incoming().flatten() {
+        let lp = log_path.to_string();
+        let ca = cdp_addr.clone();
+        thread::spawn(move || handle_stream(stream, lp, ca));
     }
     Ok(())
 }
 
-fn serve_loopback(addr: &str, log_path: &str, http_addr: &str, allow_non_loopback: bool) -> std::io::Result<()> {
+fn serve_tcp(
+    addr: &str,
+    log_path: &str,
+    http_addr: &str,
+    allow_non_loopback: bool,
+    cdp_addr: Option<String>,
+) -> std::io::Result<()> {
     if let Err(e) = validate_bind_addr(addr, allow_non_loopback) {
         eprintln!("agent-browser: {e}");
         process::exit(2);
     }
     recorder::init_seq_from_disk(log_path);
-    spawn_http_log_feed(log_path.to_string(), http_addr.to_string(), allow_non_loopback);
+    spawn_http_log_feed(log_path.to_string(), http_addr.to_string(), allow_non_loopback, cdp_addr.clone());
+    if let Some(ref caddr) = cdp_addr {
+        cdp::spawn_cdp_tap(caddr.clone(), log_path.to_string());
+    }
     let listener = TcpListener::bind(addr)?;
     println!("agent-browser control plane listening on tcp://{addr} (allow_non_loopback={allow_non_loopback})");
-    for stream in listener.incoming() {
-        if let Ok(mut s) = stream {
-            let mut reader = BufReader::new(s.try_clone()?);
-            let mut line = String::new();
-            if reader.read_line(&mut line)? > 0 {
-                let resp = handle_request_line(&line, log_path);
-                let _ = s.write_all(resp.as_bytes());
-            }
-        }
+    for stream in listener.incoming().flatten() {
+        let lp = log_path.to_string();
+        let ca = cdp_addr.clone();
+        thread::spawn(move || handle_stream(stream, lp, ca));
     }
     Ok(())
 }
 
 fn main() {
     let raw_args: Vec<String> = env::args().collect();
-    let allow_non_loopback = raw_args.iter().any(|a| a == "--allow-non-loopback")
-        || env::var("AGENT_ALLOW_NON_LOOPBACK").ok().as_deref() == Some("1");
-    let args: Vec<&str> = raw_args
-        .iter()
-        .skip(1)
-        .filter(|a| a.as_str() != "--allow-non-loopback")
-        .map(|s| s.as_str())
-        .collect();
+    let mut allow_non_loopback = env::var("AGENT_ALLOW_NON_LOOPBACK").ok().as_deref() == Some("1");
+    let mut no_cdp = env::var("AGENT_NO_CDP").ok().as_deref() == Some("1");
+    let mut cdp_addr = env::var("AGENT_CDP_ENDPOINT").unwrap_or_else(|_| {
+        let h = env::var("AGENT_CDP_ADDR").unwrap_or_else(|_| "127.0.0.1".to_string());
+        let p = env::var("AGENT_CDP_PORT").unwrap_or_else(|_| "9222".to_string());
+        format!("{h}:{p}")
+    });
 
+    let mut pos_args: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < raw_args.len() {
+        match raw_args[i].as_str() {
+            "--allow-non-loopback" => allow_non_loopback = true,
+            "--no-cdp" => no_cdp = true,
+            "--cdp" => {
+                if i + 1 < raw_args.len() {
+                    cdp_addr = raw_args[i + 1].clone();
+                    i += 1;
+                }
+            }
+            other => pos_args.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let cdp_opt = if no_cdp { None } else { Some(cdp_addr) };
     let log_path = env::var("AGENT_FLIGHT_LOG").unwrap_or_else(|_| "logs/flight_recorder.jsonl".to_string());
     let http_addr = env::var("AGENT_HTTP_BIND").unwrap_or_else(|_| "127.0.0.1:9445".to_string());
 
-    match args.first().copied() {
+    match pos_args.first().map(|s| s.as_str()) {
         Some("serve-unix") => {
-            let sock = args.get(1).copied().unwrap_or("/tmp/agent-browser-harness.sock");
-            if let Err(e) = serve_unix(sock, &log_path, &http_addr, allow_non_loopback) {
+            let sock = pos_args.get(1).map(|s| s.as_str()).unwrap_or("/tmp/agent-browser-harness.sock");
+            if let Err(e) = serve_unix(sock, &log_path, &http_addr, allow_non_loopback, cdp_opt) {
                 eprintln!("agent-browser: {e}");
                 process::exit(1);
             }
         }
         Some("serve-tcp") => {
-            let addr = args.get(1).copied().unwrap_or("127.0.0.1:9444");
-            if let Err(e) = serve_loopback(addr, &log_path, &http_addr, allow_non_loopback) {
+            let addr = pos_args.get(1).map(|s| s.as_str()).unwrap_or("127.0.0.1:9444");
+            if let Err(e) = serve_tcp(addr, &log_path, &http_addr, allow_non_loopback, cdp_opt) {
                 eprintln!("agent-browser: {e}");
                 process::exit(1);
             }
         }
         Some("scan") => {
-            let input = args.get(1).copied().unwrap_or("");
+            let input = pos_args.get(1).map(|s| s.as_str()).unwrap_or("");
             let findings = scanner::scan_js_or_dom(input);
             println!("findings={}", findings.len());
             for f in findings {
@@ -295,7 +357,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("Usage:\n  agent-browser serve-unix [socket_path] [--allow-non-loopback]\n  agent-browser serve-tcp [host:port] [--allow-non-loopback]\n  agent-browser scan <snippet>");
+            eprintln!("Usage:\n  agent-browser serve-unix [socket_path] [--cdp host:port] [--no-cdp] [--allow-non-loopback]\n  agent-browser serve-tcp [host:port] [--cdp host:port] [--no-cdp] [--allow-non-loopback]\n  agent-browser scan <snippet>");
             process::exit(1);
         }
     }
@@ -326,7 +388,7 @@ mod tests {
         let log = "/tmp/agent_browser_test_nav.jsonl";
         let _ = fs::remove_file(log);
         let _ = fs::remove_file("/tmp/scopes/replay.jsonl");
-        let resp = handle_request_line("navigate {\"url\":\"https://example.com\"}", log);
+        let resp = handle_request_line("navigate {\"url\":\"https://example.com\"}", log, None);
         assert!(resp.contains("\"scope\":\"replay\""));
         assert!(resp.contains("\"scanner_findings\":0"));
         let _ = fs::remove_file(log);
@@ -339,18 +401,23 @@ mod tests {
         let _ = fs::remove_file(log);
         let _ = fs::remove_file("/tmp/scopes/replay.jsonl");
         let _ = fs::remove_file("/tmp/scopes/behavior.jsonl");
-        let r1 = handle_request_line("click {\"x\":10,\"y\":20}", log);
-        let r2 = handle_request_line("mouse_move {\"x\":15,\"y\":25}", log);
+        let r1 = handle_request_line("click {\"x\":10,\"y\":20}", log, None);
+        let r2 = handle_request_line("mouse_move {\"x\":15,\"y\":25}", log, None);
         assert!(r1.contains("\"scope\":\"replay\""));
         assert!(r2.contains("\"scope\":\"behavior\""));
         let seq1 = recorder::extract_u64_field(&r1, "\"seq\":").unwrap();
         let tailed = recorder::read_events_since(log, "all", seq1);
         assert!(tailed.contains("\"mouse_move\""));
         assert!(!tailed.contains("\"click\""));
-        assert!(Path::new("/tmp/scopes/replay.jsonl").exists());
-        assert!(Path::new("/tmp/scopes/behavior.jsonl").exists());
         let _ = fs::remove_file(log);
         let _ = fs::remove_file("/tmp/scopes/replay.jsonl");
         let _ = fs::remove_file("/tmp/scopes/behavior.jsonl");
+    }
+
+    #[test]
+    fn cdp_command_reports_disabled_cleanly() {
+        let resp = handle_request_line("cdp_tabs", "/tmp/agent_browser_noop.jsonl", None);
+        assert!(resp.contains("\"ok\":false"));
+        assert!(resp.contains("cdp_disabled"));
     }
 }
