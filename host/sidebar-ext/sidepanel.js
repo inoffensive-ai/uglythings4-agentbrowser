@@ -19,6 +19,7 @@ const MANUAL_OPS = new Set([
 ]);
 
 let lastSeq = 0;
+let currentSessionId = "";
 let events = [];
 
 function escapeHtml(s) {
@@ -110,6 +111,13 @@ async function poll() {
     const scope = encodeURIComponent(scopeEl.value || "all");
     const r = await fetch(`${FEED_BASE}/events?scope=${scope}&after_seq=${lastSeq}`, { cache: "no-store" });
     if (!r.ok) return;
+    const sid = r.headers.get("X-Session-Id") || "";
+    if (sid && currentSessionId && sid !== currentSessionId) {
+      events = [];
+      lastSeq = 0;
+      logEl.innerHTML = "";
+    }
+    if (sid) currentSessionId = sid;
     const text = await r.text();
     if (!text.trim()) return;
     const fresh = [];

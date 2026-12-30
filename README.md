@@ -19,13 +19,10 @@ cargo test
    ```bash
    ./scripts/fetch-vendor.sh chromium <pinned_url> <expected_sha256>
    ```
-2. Start the pure-Rust control plane (`0600` UNIX socket + built-in CDP tap + scoped flight recorder):
+2. Start the unified control plane + visible isolated browser (fresh timestamped session log; closes together when you close either):
    ```bash
-   ./target/release/agent-browser serve-unix /tmp/agent-browser-harness.sock
+   ./target/release/agent-browser up https://example.com
    ```
-3. Launch the visible isolated browser (attaches native Side Panel extension):
-   ```bash
-   ./host/launch.sh https://example.com
-   ```
+   *(Or pass `--keep-alive` to `serve-unix` if you want `:9445` / the socket to stay up across browser restarts, creating a new timestamped session log on each reconnect.)*
 
 See [socket-control.md](socket-control.md) for the external control socket protocol, live `cdp_*` commands, scoped logs, and HTTP incremental tailing, and [MILESTONES.md](MILESTONES.md) for planned replay optimization and visual cursor milestones.

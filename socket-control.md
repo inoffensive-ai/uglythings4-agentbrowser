@@ -2,9 +2,26 @@
 
 `agent-browser` exposes a line-delimited control and telemetry socket (`0600` UNIX domain socket by default, or optional TCP) alongside the Chrome DevTools Protocol (CDP) bridge and scoped flight recorder — all inside one pure-Rust binary with zero Python or Node runtime dependencies.
 
-## 1. Starting the Control Plane
+## 1. Starting the Control Plane (Unified Process Management)
 
-Default (UNIX socket `0600` + live CDP tap on `127.0.0.1:9222` + HTTP log feed on `127.0.0.1:9445`):
+By default, `agent-browser` uses **unified process management**: browser close stops `agent-browser`, and `agent-browser` close (`SIGINT` / `SIGTERM` / `shutdown` / `cdp_quit`) stops Chromium and removes the socket.
+
+Every startup (and every browser reconnect under `--keep-alive`) creates a **new timestamped session log directory**:
+
+```text
+logs/sessions/<YYYYMMDD-HHMMSS-mmm>-<pid>/
+  ├── flight_recorder.jsonl
+  ├── scopes/{replay,behavior,analysis}.jsonl
+  └── captures/
+```
+
+Single-command unified start (launches `./host/launch.sh` + UNIX socket `0600` + CDP tap + HTTP `:9445`):
+
+```bash
+./target/release/agent-browser up https://example.com --profile profiles/agent-isolated
+```
+
+Or run `serve-unix` standalone (automatically exits when the attached browser closes unless `--keep-alive` is passed):
 
 ```bash
 ./target/release/agent-browser serve-unix /tmp/agent-browser-harness.sock
@@ -14,11 +31,14 @@ Default (UNIX socket `0600` + live CDP tap on `127.0.0.1:9222` + HTTP log feed o
 
 | Option / Env Var | Default | Purpose |
 | --- | --- | --- |
+| `up [url]` / `--launch [url]` | `about:blank` | Spawn and own Chromium (`./host/launch.sh`) in unified lifecycle |
+| `--profile <dir>` / `AGENT_PROFILE_DIR` | `profiles/agent-isolated` | Dedicated isolated browser profile (`chmod 700`) |
 | `--cdp <host:port>` / `AGENT_CDP_ENDPOINT` | `127.0.0.1:9222` | Target Chrome CDP endpoint for live control & tap |
 | `--no-cdp` / `AGENT_NO_CDP=1` | disabled (`0`) | Run control socket in recorder-only mode (no CDP attach) |
+| `--keep-alive` / `AGENT_KEEP_ALIVE=1` | disabled (`0`) | Keep daemon/HTTP `:9445` alive across browser restarts (rotates to a new timestamped log each reconnect) |
 | `--allow-non-loopback` / `AGENT_ALLOW_NON_LOOPBACK=1` | disabled (`0`) | Allow non-loopback `serve-tcp` / `AGENT_HTTP_BIND` addresses |
 | `AGENT_HTTP_BIND` | `127.0.0.1:9445` | HTTP incremental log feed & extension `POST /record` bind |
-| `AGENT_FLIGHT_LOG` | `logs/flight_recorder.jsonl` | Unified flight log path (scoped logs go under `<dir>/scopes/`) |
+| `AGENT_FLIGHT_LOG` | *(auto timestamped session)* | Override timestamped session directory with a fixed JSONL path |
 | `AGENT_RECORD_TOKEN` | unset | Optional `X-Harness-Token` header requirement on HTTP `:9445` |
 
 Example TCP control plane (loopback or opt-in non-loopback):
@@ -68,7 +88,8 @@ These commands drive the running visible Chrome instance via CDP **and** write s
 | `cdp_type` | `<css_selector> <text>` | `replay` (`type`) | Focuses element and types via CDP `Input.insertText` |
 | `cdp_eval` | `<js_expression>` | `analysis` (`eval_js`) | Runs `Runtime.evaluate`, scans output, returns `"raw"` (up to 4 KiB) |
 | `cdp_dom` | *(none)* | `analysis` (`dom_snapshot`) | Captures `{url,title,text}` (up to 8 KiB) + `"snapshot"` |
-| `cdp_screenshot` | *(none)* | `replay` (`screenshot`) | Captures PNG to `captures/<sha256_16>.png`; returns `"path"`, `"bytes"` |
+| `cdp_screenshot` | *(none)* | `replay` (`screenshot`) | Captures PNG to `<session>/captures/<sha256_16>.png`; returns `"path"`, `"bytes"` |
+| `cdp_quit` / `shutdown` | *(none)* | `replay` | Closes browser (`Browser.close`), removes socket, stops `agent-browser` |
 
 ---
 

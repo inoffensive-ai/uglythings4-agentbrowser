@@ -1,17 +1,113 @@
-//! Thread-safe, append-only scoped JSONL flight recorder + SHA-256 integrity hashing.
+//! Thread-safe, append-only, session-timestamped & scoped JSONL flight recorder + SHA-256 hashing.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-static RECORDER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
+struct RecorderState {
+    session_id: String,
+    base_log_path: PathBuf,
+    next_seq: u64,
+    fixed_path: bool,
+}
 
-fn lock() -> &'static Mutex<()> {
-    RECORDER_LOCK.get_or_init(|| Mutex::new(()))
+static STATE: OnceLock<Mutex<RecorderState>> = OnceLock::new();
+
+fn state() -> &'static Mutex<RecorderState> {
+    STATE.get_or_init(|| {
+        let (sid, path) = make_timestamped_session_path("logs");
+        Mutex::new(RecorderState {
+            session_id: sid,
+            base_log_path: path,
+            next_seq: 1,
+            fixed_path: false,
+        })
+    })
+}
+
+/// Convert Unix epoch seconds to `(year, month, day, hour, min, sec)` in UTC.
+fn utc_components(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let sec = (secs % 60) as u32;
+    let total_min = secs / 60;
+    let min = (total_min % 60) as u32;
+    let total_hr = total_min / 60;
+    let hr = (total_hr % 24) as u32;
+    let days = (total_hr / 24) as i64;
+
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m, d, hr, min, sec)
+}
+
+pub fn make_timestamped_session_path(logs_root: &str) -> (String, PathBuf) {
+    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let (y, m, d, hh, mm, ss) = utc_components(dur.as_secs());
+    let millis = dur.subsec_millis();
+    let sid = format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}-{millis:03}-{}", process::id());
+    let path = Path::new(logs_root)
+        .join("sessions")
+        .join(&sid)
+        .join("flight_recorder.jsonl");
+    (sid, path)
+}
+
+/// Initialize the active session log. When `explicit_log_path` is `None`, always creates a new
+/// timestamped session directory under `logs/sessions/<UTC-ts>-<pid>/`.
+pub fn init_session(explicit_log_path: Option<&str>) -> String {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = explicit_log_path {
+        let pb = PathBuf::from(p);
+        let max_seq = scan_max_seq(&pb);
+        st.session_id = format!("fixed-{}", process::id());
+        st.base_log_path = pb;
+        st.next_seq = max_seq + 1;
+        st.fixed_path = true;
+    } else {
+        let (sid, pb) = make_timestamped_session_path("logs");
+        st.session_id = sid;
+        st.base_log_path = pb;
+        st.next_seq = 1;
+        st.fixed_path = false;
+    }
+    st.base_log_path.to_string_lossy().to_string()
+}
+
+/// Rotate to a fresh timestamped session log (used on `--keep-alive` browser reconnects).
+pub fn rotate_session() -> String {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if !st.fixed_path {
+        let (sid, pb) = make_timestamped_session_path("logs");
+        st.session_id = sid;
+        st.base_log_path = pb;
+        st.next_seq = 1;
+    }
+    st.base_log_path.to_string_lossy().to_string()
+}
+
+pub fn current_session_id() -> String {
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .session_id
+        .clone()
+}
+
+pub fn current_captures_dir() -> PathBuf {
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let parent = st.base_log_path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join("captures")
 }
 
 /// Sanitize a scope name to safe filename characters (`[a-z0-9_-]`).
@@ -28,7 +124,7 @@ pub fn sanitize_scope(scope: &str) -> String {
     }
 }
 
-/// Resolve the log file path for a given scope (`all` uses main `log_path`).
+/// Resolve the log file path for a given scope (`all` uses main `base_log_path`).
 pub fn scope_log_path(base_log_path: &str, scope: &str) -> PathBuf {
     let norm = sanitize_scope(scope);
     if norm == "all" || norm == "flight_recorder" {
@@ -39,14 +135,9 @@ pub fn scope_log_path(base_log_path: &str, scope: &str) -> PathBuf {
     parent.join("scopes").join(format!("{norm}.jsonl"))
 }
 
-/// Initialize sequence counter from any existing entries in `base_log_path`.
-pub fn init_seq_from_disk(base_log_path: &str) {
-    let _g = lock().lock().unwrap_or_else(|e| e.into_inner());
-    if NEXT_SEQ.load(Ordering::Relaxed) > 0 {
-        return;
-    }
+fn scan_max_seq(path: &Path) -> u64 {
     let mut max_seq: u64 = 0;
-    if let Ok(f) = fs::File::open(base_log_path) {
+    if let Ok(f) = fs::File::open(path) {
         let mut lines_count: u64 = 0;
         for line in BufReader::new(f).lines().flatten() {
             if line.trim().is_empty() {
@@ -63,7 +154,7 @@ pub fn init_seq_from_disk(base_log_path: &str) {
             max_seq = lines_count;
         }
     }
-    NEXT_SEQ.store(max_seq + 1, Ordering::SeqCst);
+    max_seq
 }
 
 pub fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
@@ -156,27 +247,55 @@ fn append_line(path: &Path, line: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Append a serialized event with monotonic `seq`, `ts_ms`, `scope`, and SHA-256 to both
-/// the unified flight log and the per-scope log (`logs/scopes/<scope>.jsonl`).
-/// Replay-scoped events preserve full payloads (up to 64 KiB) for deterministic replay.
-pub fn append_scoped_event(
+/// Append to the currently active session log (and its `scopes/<scope>.jsonl` file).
+pub fn append_active_scoped_event(
+    scope: &str,
+    op: &str,
+    untrusted_payload: &str,
+    findings_count: usize,
+) -> io::Result<(u64, String)> {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let base_str = st.base_log_path.to_string_lossy().to_string();
+    let seq = st.next_seq;
+    st.next_seq += 1;
+    let res = write_scoped_line(&base_str, seq, scope, op, untrusted_payload, findings_count)?;
+    Ok((seq, res))
+}
+
+/// Append to an explicit `base_log_path` (used directly by unit tests or isolated paths).
+pub fn append_scoped_event_to_path(
     base_log_path: &str,
     scope: &str,
     op: &str,
     untrusted_payload: &str,
     findings_count: usize,
 ) -> io::Result<(u64, String)> {
-    init_seq_from_disk(base_log_path);
-    let _guard = lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let seq = if st.base_log_path == Path::new(base_log_path) {
+        let s = st.next_seq;
+        st.next_seq += 1;
+        s
+    } else {
+        scan_max_seq(Path::new(base_log_path)) + 1
+    };
+    let digest = write_scoped_line(base_log_path, seq, scope, op, untrusted_payload, findings_count)?;
+    Ok((seq, digest))
+}
 
-    let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst).max(1);
+fn write_scoped_line(
+    base_log_path: &str,
+    seq: u64,
+    scope: &str,
+    op: &str,
+    untrusted_payload: &str,
+    findings_count: usize,
+) -> io::Result<String> {
     let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let ts = dur.as_secs();
     let ts_ms = dur.as_millis();
     let digest = sha256_hex(untrusted_payload.as_bytes());
     let norm_scope = sanitize_scope(scope);
 
-    // Keep full payload for replay/behavior/analysis up to 16 KiB in preview so replay needs zero sidecar fetch.
     let cap = if norm_scope == "replay" || norm_scope == "behavior" {
         16384
     } else {
@@ -200,12 +319,21 @@ pub fn append_scoped_event(
     if scoped_path != Path::new(base_log_path) {
         append_line(&scoped_path, line.as_bytes())?;
     }
-    Ok((seq, digest))
+    Ok(digest)
 }
 
-/// Read lines from `base_log_path` (or `logs/scopes/<scope>.jsonl`) with `seq > after_seq`.
-pub fn read_events_since(base_log_path: &str, scope: &str, after_seq: u64) -> String {
-    let target = scope_log_path(base_log_path, scope);
+/// Read lines from the active session (or explicit `base_log_path`) with `seq > after_seq`.
+pub fn read_events_since(explicit_log_path: Option<&str>, scope: &str, after_seq: u64) -> String {
+    let base_owned = match explicit_log_path {
+        Some(p) => p.to_string(),
+        None => state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .base_log_path
+            .to_string_lossy()
+            .to_string(),
+    };
+    let target = scope_log_path(&base_owned, scope);
     let raw = fs::read_to_string(&target).unwrap_or_default();
     if after_seq == 0 {
         return raw;

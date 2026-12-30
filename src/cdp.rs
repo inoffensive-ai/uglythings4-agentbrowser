@@ -8,8 +8,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -627,7 +626,7 @@ impl WsConn {
     }
 }
 
-fn tap_tab_thread(page: CdpTarget, log_path: String, active_ids: Arc<Mutex<HashSet<String>>>) {
+fn tap_tab_thread(page: CdpTarget, active_ids: Arc<Mutex<HashSet<String>>>) {
     let tid = page.id.clone();
     let clean_tid = tid.replace('"', "");
     let tap_js = TAP_JS_TEMPLATE.replace("__TAB_ID__", &clean_tid);
@@ -682,7 +681,7 @@ fn tap_tab_thread(page: CdpTarget, log_path: String, active_ids: Arc<Mutex<HashS
                         "replay"
                     };
                     let findings = scanner::scan_js_or_dom(&data_slice);
-                    let _ = recorder::append_scoped_event(&log_path, scope, &op, &data_slice, findings.len());
+                    let _ = recorder::append_active_scoped_event(scope, &op, &data_slice, findings.len());
                 }
             }
         }
@@ -693,26 +692,59 @@ fn tap_tab_thread(page: CdpTarget, log_path: String, active_ids: Arc<Mutex<HashS
     }
 }
 
-/// Start the native Rust CDP tab discovery & isolated-world tap loop in background threads.
-pub fn spawn_cdp_tap(cdp_addr: String, log_path: String) {
+/// Ask Chromium over CDP to close gracefully (`Browser.close`).
+pub fn close_browser(cdp_addr: &str) -> Result<(), String> {
+    let url = browser_ws_url(cdp_addr)?;
+    let mut ws = WsConn::connect(&url)?;
+    let _ = ws.call("Browser.close", "{}");
+    Ok(())
+}
+
+/// Start the native Rust CDP tab discovery & isolated-world tap loop.
+/// In unified lifecycle mode (`keep_alive == false`), once Chromium has connected at least once
+/// and then closes, `stop_flag` is set so `agent-browser` shuts down cleanly alongside it.
+/// In `--keep-alive` mode, browser reconnects rotate automatically to a fresh timestamped session log.
+pub fn spawn_cdp_tap(cdp_addr: String, keep_alive: bool, stop_flag: Arc<AtomicBool>) {
     let active_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     thread::spawn(move || {
-        println!("agent-browser native Rust CDP tap targeting http://{cdp_addr}");
-        loop {
-            if let Ok(targets) = list_targets(&cdp_addr) {
-                for page in targets {
-                    if page.kind == "page"
-                        && !page.url.starts_with("chrome-extension://")
-                        && !page.ws_url.is_empty()
-                    {
-                        let insert_ok = active_ids
-                            .lock()
-                            .map(|mut g| g.insert(page.id.clone()))
-                            .unwrap_or(false);
-                        if insert_ok {
-                            let lp = log_path.clone();
-                            let ids = Arc::clone(&active_ids);
-                            thread::spawn(move || tap_tab_thread(page, lp, ids));
+        println!(
+            "agent-browser native Rust CDP tap targeting http://{cdp_addr} (keep_alive={keep_alive})"
+        );
+        let mut had_cdp = false;
+        let mut offline_ticks: u32 = 0;
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            match list_targets(&cdp_addr) {
+                Ok(targets) => {
+                    if had_cdp && offline_ticks >= 2 && keep_alive {
+                        let rotated = recorder::rotate_session();
+                        println!("[lifecycle] browser restarted; rotated session log to {rotated}");
+                    }
+                    had_cdp = true;
+                    offline_ticks = 0;
+                    for page in targets {
+                        if page.kind == "page"
+                            && !page.url.starts_with("chrome-extension://")
+                            && !page.ws_url.is_empty()
+                        {
+                            let insert_ok = active_ids
+                                .lock()
+                                .map(|mut g| g.insert(page.id.clone()))
+                                .unwrap_or(false);
+                            if insert_ok {
+                                let ids = Arc::clone(&active_ids);
+                                thread::spawn(move || tap_tab_thread(page, ids));
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    if had_cdp {
+                        offline_ticks += 1;
+                        if !keep_alive && offline_ticks >= 2 {
+                            println!("[lifecycle] browser disconnected; stopping agent-browser");
+                            stop_flag.store(true, Ordering::SeqCst);
+                            break;
                         }
                     }
                 }
@@ -766,13 +798,20 @@ fn json_err(msg: &str) -> String {
     format!("{{\"ok\":false,\"error\":\"{}\"}}\n", recorder::json_escape(msg))
 }
 
-/// Execute live browser control operations over CDP and log directly to scoped flight logs.
-pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, log_path: &str) -> String {
+/// Execute live browser control operations over CDP and log directly to the active session log.
+pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, stop_flag: &AtomicBool) -> String {
     let Some(addr) = cdp_addr else {
         return json_err("cdp_disabled");
     };
 
     match op {
+        "cdp_quit" => {
+            let _ = close_browser(addr);
+            stop_flag.store(true, Ordering::SeqCst);
+            let (seq, sha) = recorder::append_active_scoped_event("replay", "cdp_quit", "{}", 0)
+                .unwrap_or((0, String::new()));
+            json_ok_envelope(seq, "replay", op, &sha, 0, "\"closing\":true")
+        }
         "cdp_tabs" => match list_targets(addr) {
             Ok(targets) => {
                 let items: Vec<String> = targets
@@ -788,7 +827,7 @@ pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, log_path:
                     })
                     .collect();
                 let payload = format!("[{}]", items.join(","));
-                let (seq, sha) = recorder::append_scoped_event(log_path, "analysis", op, &payload, 0)
+                let (seq, sha) = recorder::append_active_scoped_event("analysis", op, &payload, 0)
                     .unwrap_or((0, String::new()));
                 json_ok_envelope(seq, "analysis", op, &sha, 0, &format!("\"tabs\":{payload}"))
             }
@@ -807,7 +846,7 @@ pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, log_path:
                 Ok(resp) => {
                     let tid = json_get_str(&resp, "targetId").unwrap_or_default();
                     let ev = format!("{{\"url\":\"{}\",\"targetId\":\"{}\"}}", recorder::json_escape(url), recorder::json_escape(&tid));
-                    let (seq, sha) = recorder::append_scoped_event(log_path, "replay", "tab_open", &ev, findings).unwrap_or((0, String::new()));
+                    let (seq, sha) = recorder::append_active_scoped_event("replay", "tab_open", &ev, findings).unwrap_or((0, String::new()));
                     json_ok_envelope(seq, "replay", "cdp_open", &sha, findings, &format!("\"targetId\":\"{}\"", recorder::json_escape(&tid)))
                 }
                 Err(e) => json_err(&e),
@@ -825,7 +864,7 @@ pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, log_path:
                 Ok(_) => {
                     let rec_op = if op == "cdp_activate" { "tab_switch" } else { "tab_close" };
                     let ev = format!("{{\"tabId\":\"{}\"}}", recorder::json_escape(tid));
-                    let (seq, sha) = recorder::append_scoped_event(log_path, "replay", rec_op, &ev, 0).unwrap_or((0, String::new()));
+                    let (seq, sha) = recorder::append_active_scoped_event("replay", rec_op, &ev, 0).unwrap_or((0, String::new()));
                     json_ok_envelope(seq, "replay", op, &sha, 0, "")
                 }
                 Err(e) => json_err(&e),
@@ -844,7 +883,7 @@ pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, log_path:
                 Ok(resp) => {
                     let fid = json_get_str(&resp, "frameId").unwrap_or_default();
                     let ev = format!("{{\"url\":\"{}\",\"source\":\"socket\"}}", recorder::json_escape(url));
-                    let (seq, sha) = recorder::append_scoped_event(log_path, "replay", "navigate", &ev, findings).unwrap_or((0, String::new()));
+                    let (seq, sha) = recorder::append_active_scoped_event("replay", "navigate", &ev, findings).unwrap_or((0, String::new()));
                     json_ok_envelope(seq, "replay", op, &sha, findings, &format!("\"frameId\":\"{}\"", recorder::json_escape(&fid)))
                 }
                 Err(e) => json_err(&e),
@@ -868,7 +907,7 @@ pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, log_path:
                         return json_err("selector_not_found");
                     }
                     let ev = format!("{{\"selector\":\"{}\",\"source\":\"socket\",\"result\":{}}}", esc_sel, val);
-                    let (seq, sha) = recorder::append_scoped_event(log_path, "replay", "click", &ev, 0).unwrap_or((0, String::new()));
+                    let (seq, sha) = recorder::append_active_scoped_event("replay", "click", &ev, 0).unwrap_or((0, String::new()));
                     json_ok_envelope(seq, "replay", op, &sha, 0, &format!("\"clicked\":\"{}\"", esc_sel))
                 }
                 Err(e) => json_err(&e),
@@ -893,7 +932,7 @@ pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, log_path:
             }) {
                 Ok(_) => {
                     let ev = format!("{{\"selector\":\"{}\",\"len\":{},\"source\":\"socket\"}}", esc_sel, text.len());
-                    let (seq, sha) = recorder::append_scoped_event(log_path, "replay", "type", &ev, 0).unwrap_or((0, String::new()));
+                    let (seq, sha) = recorder::append_active_scoped_event("replay", "type", &ev, 0).unwrap_or((0, String::new()));
                     json_ok_envelope(seq, "replay", op, &sha, 0, "")
                 }
                 Err(e) => json_err(&e),
@@ -912,7 +951,7 @@ pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, log_path:
             }) {
                 Ok(resp) => {
                     let findings = scanner::scan_js_or_dom(&resp);
-                    let (seq, sha) = recorder::append_scoped_event(log_path, "analysis", "eval_js", &resp, findings.len()).unwrap_or((0, String::new()));
+                    let (seq, sha) = recorder::append_active_scoped_event("analysis", "eval_js", &resp, findings.len()).unwrap_or((0, String::new()));
                     json_ok_envelope(seq, "analysis", op, &sha, findings.len(), &format!("\"raw\":\"{}\"", recorder::json_escape(&resp.chars().take(4096).collect::<String>())))
                 }
                 Err(e) => json_err(&e),
@@ -926,7 +965,7 @@ pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, log_path:
                 Ok(resp) => {
                     let val = json_get_str(&resp, "value").unwrap_or(resp);
                     let findings = scanner::scan_js_or_dom(&val);
-                    let (seq, sha) = recorder::append_scoped_event(log_path, "analysis", "dom_snapshot", &val, findings.len()).unwrap_or((0, String::new()));
+                    let (seq, sha) = recorder::append_active_scoped_event("analysis", "dom_snapshot", &val, findings.len()).unwrap_or((0, String::new()));
                     json_ok_envelope(seq, "analysis", op, &sha, findings.len(), &format!("\"snapshot\":\"{}\"", recorder::json_escape(&val)))
                 }
                 Err(e) => json_err(&e),
@@ -947,8 +986,7 @@ pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, log_path:
                         Err(e) => return json_err(&e),
                     };
                     let digest = recorder::sha256_hex(&bytes);
-                    let cap_dir = Path::new(log_path).parent().unwrap_or_else(|| Path::new(".")).join("../captures");
-                    let clean_dir = if let Ok(p) = fs::canonicalize(&cap_dir) { p } else { Path::new("captures").to_path_buf() };
+                    let clean_dir = recorder::current_captures_dir();
                     let _ = fs::create_dir_all(&clean_dir);
                     let file_path = clean_dir.join(format!("{}.png", &digest[..16]));
                     if let Err(e) = fs::write(&file_path, &bytes) {
@@ -956,7 +994,7 @@ pub fn handle_cdp_command(op: &str, arg: &str, cdp_addr: Option<&str>, log_path:
                     }
                     let path_str = file_path.to_string_lossy().to_string();
                     let ev = format!("{{\"path\":\"{}\",\"bytes\":{},\"sha256\":\"{}\"}}", recorder::json_escape(&path_str), bytes.len(), digest);
-                    let (seq, _) = recorder::append_scoped_event(log_path, "replay", "screenshot", &ev, 0).unwrap_or((0, String::new()));
+                    let (seq, _) = recorder::append_active_scoped_event("replay", "screenshot", &ev, 0).unwrap_or((0, String::new()));
                     json_ok_envelope(seq, "replay", op, &digest, 0, &format!("\"path\":\"{}\",\"bytes\":{}", recorder::json_escape(&path_str), bytes.len()))
                 }
                 Err(e) => json_err(&e),
